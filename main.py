@@ -16,7 +16,10 @@ import mmap
 import tracemalloc
 import resource
 import socket
-from typing import Dict, List, Optional, Tuple, Any, Set, Union
+import gc
+import pwd
+import grp
+from typing import Dict, List, Optional, Tuple, Any, Set, Union, Generator, Callable
 from dataclasses import dataclass, field, asdict
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -33,6 +36,7 @@ MIN_CIDR_IPV6 = 0
 MAX_CIDR_IPV6 = 128
 MAX_PATH_LENGTH = 4096
 MAX_IP_STRING_LENGTH = 256
+MAX_FILE_READ_SIZE = 10485760
 
 TCP_STATES = {
     '01': "ESTABLISHED",
@@ -74,27 +78,13 @@ COLORS = {
     'error': '\033[91m',
 }
 
-def read_with_timeout(filepath: str, timeout_seconds: int = 5) -> Optional[str]:
-    try:
-        with open(filepath, 'r') as f:
-            chunks = []
-            deadline = time.time() + timeout_seconds
-            while time.time() < deadline:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            if time.time() >= deadline:
-                raise TimeoutError(f"Timeout reading {filepath}")
-            return ''.join(chunks)
-    except (OSError, IOError, TimeoutError) as e:
-        Logger.get_instance().debug(f"Failed to read {filepath}: {e}")
-        return None
-    except Exception as e:
-        Logger.get_instance().debug(f"Unexpected error reading {filepath}: {e}")
-        return None
-
 class ConfigError(Exception):
+    pass
+
+class SecurityError(Exception):
+    pass
+
+class ResourceLimitError(Exception):
     pass
 
 @dataclass
@@ -103,6 +93,38 @@ class ConfigEntry:
     min_value: Optional[Union[int, float]] = None
     max_value: Optional[Union[int, float]] = None
     value_type: type = str
+
+class ResourceLimits:
+    _initialized = False
+    
+    @classmethod
+    def initialize(cls) -> None:
+        if cls._initialized:
+            return
+        try:
+            resource.setrlimit(resource.RLIMIT_CPU, (30, 60))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024 * 1024, 150 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 4096))
+            resource.setrlimit(resource.RLIMIT_NPROC, (100, 200))
+            cls._initialized = True
+        except (resource.error, ValueError) as e:
+            raise ResourceLimitError(f"Failed to set resource limits: {e}")
+
+    @classmethod
+    def drop_privileges(cls) -> None:
+        try:
+            if os.geteuid() == 0:
+                try:
+                    nobody = pwd.getpwnam('nobody')
+                    nogroup = grp.getgrnam('nogroup')
+                    os.setgid(nogroup.gr_gid)
+                    os.setuid(nobody.pw_uid)
+                    os.environ['HOME'] = '/tmp'
+                    os.chdir('/tmp')
+                except (KeyError, OSError, pwd.error, grp.error) as e:
+                    raise SecurityError(f"Failed to drop privileges: {e}")
+        except OSError:
+            pass
 
 class Config:
     _instance = None
@@ -136,7 +158,7 @@ class Config:
         'fast_process_scan': ConfigEntry(True, None, None, bool),
         'skip_kernel_threads': ConfigEntry(True, None, None, bool),
         'file_operation_timeout': ConfigEntry(5, 1, 30, int),
-        'log_max_bytes': ConfigEntry(10485760, 1024, 1073741824, int),
+        'log_max_bytes': ConfigEntry(10485710, 1024, 1073741824, int),
         'log_backup_count': ConfigEntry(5, 0, 100, int),
         'max_retry_attempts': ConfigEntry(3, 1, 10, int),
         'retry_base_delay': ConfigEntry(0.1, 0.01, 5.0, float),
@@ -409,7 +431,7 @@ class Logger:
             cls._instance = cls()
         return cls._instance
 
-class Security:
+class PathValidator:
     @staticmethod
     def validate_path(path: str) -> bool:
         if len(path) > MAX_PATH_LENGTH:
@@ -421,34 +443,36 @@ class Security:
                 return False
             
             normalized = os.path.normpath(real_path)
-            
-            parts = normalized.split('/')
-            if '..' in parts or '.' in parts:
+            if normalized != real_path:
                 return False
                 
             if not normalized.startswith('/proc/'):
                 return False
                 
+            if '..' in normalized.split('/'):
+                return False
+
+            allowed_patterns = [
+                r'^/proc/net/(tcp|tcp6|udp|udp6|raw|raw6|unix)$',
+                r'^/proc/[1-9][0-9]*$',
+                r'^/proc/[1-9][0-9]*/(comm|status|cmdline|exe|fd|net|fdinfo)$',
+                r'^/proc/[1-9][0-9]*/fd/[1-9][0-9]*$',
+                r'^/proc/version$',
+                r'^/proc/self$',
+                r'^/proc/self/(comm|status|cmdline|exe|fd|net|fdinfo)$',
+                r'^/proc/self/fd/[1-9][0-9]*$'
+            ]
+
+            for pattern in allowed_patterns:
+                if re.match(pattern, normalized):
+                    return True
+
+            return False
+
         except (OSError, ValueError):
             return False
 
-        allowed_patterns = [
-            r'^/proc/net/(tcp|tcp6|udp|udp6|raw|raw6|unix)$',
-            r'^/proc/[1-9][0-9]*$',
-            r'^/proc/[1-9][0-9]*/(comm|status|cmdline|exe|fd|net|fdinfo)$',
-            r'^/proc/[1-9][0-9]*/fd/[1-9][0-9]*$',
-            r'^/proc/version$',
-            r'^/proc/self$',
-            r'^/proc/self/(comm|status|cmdline|exe|fd|net|fdinfo)$',
-            r'^/proc/self/fd/[1-9][0-9]*$'
-        ]
-
-        for pattern in allowed_patterns:
-            if re.match(pattern, normalized):
-                return True
-
-        return False
-
+class ProcValidator:
     @staticmethod
     def validate_proc_filesystem() -> None:
         if not os.path.isdir('/proc'):
@@ -457,6 +481,7 @@ class Security:
         if not os.access('/proc/self', os.R_OK) and not os.access('/proc/version', os.R_OK):
             raise RuntimeError("/proc not accessible")
 
+class IntegerValidator:
     @staticmethod
     def validate_integer(value: Any, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
         try:
@@ -476,13 +501,73 @@ class Security:
         max_pid = Config().get('max_pid', 4194304)
         return pid > 0 and pid <= max_pid
 
-    @staticmethod
-    def create_temp_file(prefix: str, directory: Optional[str] = None) -> str:
+class TempFileManager:
+    _files = []
+    _lock = threading.RLock()
+    _max_files = 1000
+    _cleanup_done = False
+
+    @classmethod
+    def create_temp_file(cls, prefix: str, directory: Optional[str] = None) -> str:
         directory = directory or tempfile.gettempdir()
         fd, temp_file = tempfile.mkstemp(prefix=prefix, dir=directory)
         os.close(fd)
-        TempFileRegistry.register(temp_file)
+        cls.register(temp_file)
         return temp_file
+
+    @classmethod
+    def register(cls, filepath: str) -> None:
+        with cls._lock:
+            if len(cls._files) >= cls._max_files:
+                oldest = cls._files.pop(0)
+                try:
+                    os.unlink(oldest)
+                except OSError:
+                    pass
+            cls._files.append(filepath)
+
+    @classmethod
+    def cleanup(cls) -> None:
+        with cls._lock:
+            if cls._cleanup_done:
+                return
+            for filepath in cls._files:
+                try:
+                    os.unlink(filepath)
+                except OSError:
+                    pass
+            cls._files.clear()
+            cls._cleanup_done = True
+
+    @classmethod
+    def get_registered_files(cls) -> list:
+        with cls._lock:
+            return cls._files.copy()
+
+    @classmethod
+    def set_max_files(cls, max_files: int) -> None:
+        cls._max_files = max_files
+
+class Security:
+    @staticmethod
+    def validate_path(path: str) -> bool:
+        return PathValidator.validate_path(path)
+
+    @staticmethod
+    def validate_proc_filesystem() -> None:
+        ProcValidator.validate_proc_filesystem()
+
+    @staticmethod
+    def validate_integer(value: Any, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
+        return IntegerValidator.validate_integer(value, min_val, max_val)
+
+    @staticmethod
+    def validate_pid(pid: int) -> bool:
+        return IntegerValidator.validate_pid(pid)
+
+    @staticmethod
+    def create_temp_file(prefix: str, directory: Optional[str] = None) -> str:
+        return TempFileManager.create_temp_file(prefix, directory)
 
     @staticmethod
     def check_memory_limit(required_bytes: int) -> bool:
@@ -627,7 +712,6 @@ class PerformanceTracker:
     @classmethod
     def _trigger_gc(cls) -> None:
         if not cls._gc_triggered:
-            import gc
             gc.collect()
             cls._gc_triggered = True
 
@@ -700,7 +784,7 @@ class ErrorHandler:
 
         timeout_seconds = Config().get('file_operation_timeout', 5)
         try:
-            content = read_with_timeout(filepath, timeout_seconds)
+            content = FileReader.read_with_timeout(filepath, timeout_seconds)
             if content is None:
                 raise RuntimeError(f"Failed to read {filepath}")
             return content
@@ -735,70 +819,57 @@ class ErrorHandler:
 
         raise last_exception
 
-class TempFileRegistry:
-    _files = []
-    _lock = threading.RLock()
-    _max_files = 1000
-    _cleanup_done = False
-
-    @classmethod
-    def register(cls, filepath: str) -> None:
-        with cls._lock:
-            if len(cls._files) >= cls._max_files:
-                oldest = cls._files.pop(0)
-                try:
-                    os.unlink(oldest)
-                except OSError:
-                    pass
-            cls._files.append(filepath)
-
-    @classmethod
-    def cleanup(cls) -> None:
-        with cls._lock:
-            if cls._cleanup_done:
-                return
-            for filepath in cls._files:
-                try:
-                    os.unlink(filepath)
-                except OSError:
-                    pass
-            cls._files.clear()
-            cls._cleanup_done = True
-
-    @classmethod
-    def get_registered_files(cls) -> list:
-        with cls._lock:
-            return cls._files.copy()
-
-    @classmethod
-    def set_max_files(cls, max_files: int) -> None:
-        cls._max_files = max_files
-
 class FileReader:
     @staticmethod
-    def read(path: str, timeout_seconds: int = 5) -> Optional[str]:
-        return read_with_timeout(path, timeout_seconds)
+    def read_with_timeout(filepath: str, timeout_seconds: int = 5) -> Optional[str]:
+        f = None
+        try:
+            f = open(filepath, 'r')
+            chunks = []
+            total_size = 0
+            deadline = time.time() + timeout_seconds
+            while time.time() < deadline:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > MAX_FILE_READ_SIZE:
+                    break
+                chunks.append(chunk)
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timeout reading {filepath}")
+            return ''.join(chunks)
+        except (OSError, IOError, TimeoutError) as e:
+            Logger.get_instance().debug(f"Failed to read {filepath}: {e}")
+            return None
+        except Exception as e:
+            Logger.get_instance().debug(f"Unexpected error reading {filepath}: {e}")
+            return None
+        finally:
+            if f:
+                f.close()
 
     @staticmethod
     def read_mmap(path: str, timeout_seconds: int = 5) -> Optional[str]:
+        f = None
         try:
             deadline = time.time() + timeout_seconds
-            with open(path, 'rb') as f:
+            f = open(path, 'rb')
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timeout mmap reading {path}")
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size == 0:
+                return ""
+            if file_size > Config().get('max_file_size', 10485760):
+                return None
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timeout mmap reading {path}")
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                if mm.size() != file_size:
+                    raise RuntimeError("File size changed during read")
                 if time.time() >= deadline:
                     raise TimeoutError(f"Timeout mmap reading {path}")
-                file_size = os.fstat(f.fileno()).st_size
-                if file_size == 0:
-                    return ""
-                if file_size > Config().get('max_file_size', 10485760):
-                    return None
-                if time.time() >= deadline:
-                    raise TimeoutError(f"Timeout mmap reading {path}")
-                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                    if mm.size() != file_size:
-                        raise RuntimeError("File size changed during read")
-                    if time.time() >= deadline:
-                        raise TimeoutError(f"Timeout mmap reading {path}")
-                    return mm.read().decode('ascii', errors='ignore')
+                return mm.read().decode('ascii', errors='ignore')
         except TimeoutError:
             Logger.get_instance().debug(f"Timeout mmap reading {path}")
             return None
@@ -808,6 +879,9 @@ class FileReader:
         except Exception as e:
             Logger.get_instance().debug(f"Unexpected error in mmap read {path}: {e}")
             return None
+        finally:
+            if f:
+                f.close()
 
     @classmethod
     def close_all(cls) -> None:
@@ -961,6 +1035,8 @@ class ProcessCache:
     _lock = threading.RLock()
     _build_condition = threading.Condition(_lock)
     _name_pattern = re.compile(r'Name:\s*(.+)')
+    _socket_pattern = re.compile(r'socket:\[(\d+)\]')
+    _inode_pattern = re.compile(r'\s+(\d+)$')
 
     @classmethod
     def _get_max_cache_entries(cls) -> int:
@@ -1000,64 +1076,100 @@ class ProcessCache:
                 cls._cache_timestamp.pop(pid, None)
 
     @classmethod
-    def get_process_map(cls) -> Dict[int, str]:
-        now = time.time()
-        ttl = cls._get_cache_ttl()
-
-        with cls._lock:
-            cls._cleanup_old_entries()
-            cls._enforce_size_limit()
-
-            if cls._cache and (now - cls._last_build) <= ttl and not cls._building:
-                cls._hits += 1
-                return cls._cache.copy()
-
-            if cls._building:
-                timeout_val = Config().get('cache_rebuild_lock_timeout', 30)
-                end_time = time.time() + timeout_val
+    def _read_process_status_stream(cls, pid: int, timeout: int) -> Optional[str]:
+        f = None
+        try:
+            f = open(f"/proc/{pid}/status", 'r')
+            chunks = []
+            total_size = 0
+            max_size = 1024 * 1024
+            deadline = time.time() + timeout
+            
+            while time.time() < deadline:
+                chunk = f.read(4096)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > max_size:
+                    break
+                chunks.append(chunk)
                 
-                while cls._building and time.time() < end_time:
-                    remaining = end_time - time.time()
-                    if remaining <= 0:
-                        break
-                    cls._build_condition.wait(min(0.1, remaining))
-                
-                if cls._building:
-                    Logger.get_instance().warning("Process cache rebuild timed out")
-                    return cls._cache.copy() if cls._cache else {}
-                
-                if cls._cache and (now - cls._last_build) <= ttl:
-                    return cls._cache.copy()
+            return ''.join(chunks)
+        except Exception:
+            return None
+        finally:
+            if f:
+                f.close()
 
-            ok, memory_used = PerformanceTracker.check_memory_usage()
-            if not ok:
-                Logger.get_instance().warning("Memory usage critical, returning empty process map")
-                return {}
+    @classmethod
+    def _extract_inodes_from_proc_net_fast(cls) -> List[int]:
+        inodes = []
+        max_inodes = Config().get('max_inodes_to_scan', 100000)
+        timeout_seconds = Config().get('file_operation_timeout', 5)
+        
+        proc_paths = ['/proc/net/tcp', '/proc/net/tcp6']
+        if Config().get('enable_udp_monitoring', False):
+            proc_paths.extend(['/proc/net/udp', '/proc/net/udp6'])
 
-            cls._misses += 1
-            cls._building = True
+        for filepath in proc_paths:
+            if len(inodes) >= max_inodes:
+                break
+
+            if not os.path.exists(filepath):
+                continue
+
+            f = None
+            try:
+                content = FileReader.read_with_timeout(filepath, timeout_seconds)
+                if content is None:
+                    continue
+                    
+                lines = content.split('\n')
+                for line in lines[1:]:
+                    match = cls._inode_pattern.search(line.strip())
+                    if match:
+                        inodes.append(int(match.group(1)))
+                        if len(inodes) >= max_inodes:
+                            break
+            except Exception:
+                continue
+            finally:
+                if f:
+                    f.close()
+
+        return list(set(inodes))[:max_inodes]
+
+    @classmethod
+    def _get_process_inodes_fast(cls, pid: int) -> Set[int]:
+        inodes = set()
+        fd_path = f"/proc/{pid}/fd"
+        max_fd_scan = Config().get('max_fd_per_process', 1024)
+
+        if not os.path.isdir(fd_path):
+            return inodes
+
+        timeout_seconds = Config().get('file_operation_timeout', 5)
 
         try:
-            new_cache = cls._build_process_map_fast()
-            
-            with cls._lock:
-                if new_cache or not cls._cache:
-                    cls._cache = new_cache
-                    cls._last_build = now
-                    cls._last_scan = now
-                    for inode_int in new_cache:
-                        cls._cache_timestamp[inode_int] = now
+            deadline = time.time() + timeout_seconds
+            fd_count = 0
+            for fd in os.listdir(fd_path):
+                if fd_count >= max_fd_scan:
+                    break
+                if time.time() >= deadline:
+                    break
+                try:
+                    link = os.readlink(os.path.join(fd_path, fd))
+                    match = cls._socket_pattern.search(link)
+                    if match:
+                        inodes.add(int(match.group(1)))
+                    fd_count += 1
+                except (OSError, IOError):
+                    pass
+        except Exception:
+            pass
 
-                cls._enforce_size_limit()
-                return cls._cache.copy()
-        except Exception as e:
-            Logger.get_instance().error(f"Failed to build process cache: {e}")
-            with cls._lock:
-                return cls._cache.copy() if cls._cache else {}
-        finally:
-            with cls._lock:
-                cls._building = False
-                cls._build_condition.notify_all()
+        return inodes
 
     @classmethod
     def _build_process_map_fast(cls) -> Dict[int, str]:
@@ -1109,102 +1221,85 @@ class ProcessCache:
                     Logger.get_instance().warning("Memory critical during process scan, stopping")
                     break
 
-                try:
-                    content = read_with_timeout(f"/proc/{pid}/status", timeout_seconds)
-                    if content is None:
-                        continue
-
-                    if skip_kernel and 'Kthread' in content:
-                        continue
-
-                    name_match = cls._name_pattern.search(content)
-                    process_name = name_match.group(1).strip() if name_match else f"PID:{pid}"
-
-                    inodes = cls._get_process_inodes_fast(pid)
-
-                    if inodes:
-                        for inode in inodes:
-                            if inode in inode_set:
-                                process_map[inode] = f"{process_name} (PID:{pid})"
-                                if len(process_map) >= len(inode_set):
-                                    break
-                except TimeoutError:
-                    continue
-                except (OSError, IOError):
+                content = cls._read_process_status_stream(pid, timeout_seconds)
+                if content is None:
                     continue
 
-                if len(process_map) >= len(inode_set):
-                    break
+                if skip_kernel and 'Kthread' in content:
+                    continue
+
+                name_match = cls._name_pattern.search(content)
+                process_name = name_match.group(1).strip() if name_match else f"PID:{pid}"
+
+                inodes = cls._get_process_inodes_fast(pid)
+
+                if inodes:
+                    for inode in inodes:
+                        if inode in inode_set:
+                            process_map[inode] = f"{process_name} (PID:{pid})"
+                            if len(process_map) >= len(inode_set):
+                                break
         except PermissionError:
             pass
 
         return process_map
 
     @classmethod
-    def _extract_inodes_from_proc_net_fast(cls) -> List[int]:
-        inodes = []
-        max_inodes = Config().get('max_inodes_to_scan', 100000)
-        timeout_seconds = Config().get('file_operation_timeout', 5)
-        
-        proc_paths = ['/proc/net/tcp', '/proc/net/tcp6']
-        if Config().get('enable_udp_monitoring', False):
-            proc_paths.extend(['/proc/net/udp', '/proc/net/udp6'])
+    def get_process_map(cls) -> Dict[int, str]:
+        now = time.time()
+        ttl = cls._get_cache_ttl()
 
-        for filepath in proc_paths:
-            if len(inodes) >= max_inodes:
-                break
+        with cls._lock:
+            cls._cleanup_old_entries()
+            cls._enforce_size_limit()
 
-            if not os.path.exists(filepath):
-                continue
+            if cls._cache and (now - cls._last_build) <= ttl and not cls._building:
+                cls._hits += 1
+                return cls._cache.copy()
+
+            if cls._building:
+                timeout_val = Config().get('cache_rebuild_lock_timeout', 30)
+                end_time = time.time() + timeout_val
+                
+                while cls._building and time.time() < end_time:
+                    remaining = end_time - time.time()
+                    if remaining <= 0:
+                        break
+                    cls._build_condition.wait(min(0.1, remaining))
+                
+                if cls._building:
+                    Logger.get_instance().warning("Process cache rebuild timed out")
+                    return cls._cache.copy() if cls._cache else {}
+                
+                if cls._cache and (now - cls._last_build) <= ttl:
+                    return cls._cache.copy()
+
+            ok, memory_used = PerformanceTracker.check_memory_usage()
+            if not ok:
+                Logger.get_instance().warning("Memory usage critical, returning empty process map")
+                return {}
+
+            cls._misses += 1
+            cls._building = True
 
             try:
-                content = read_with_timeout(filepath, timeout_seconds)
-                if content is None:
-                    continue
-                    
-                lines = content.split('\n')
-                for line in lines[1:]:
-                    match = re.search(r'\s+(\d+)$', line.strip())
-                    if match:
-                        inodes.append(int(match.group(1)))
-                        if len(inodes) >= max_inodes:
-                            break
-            except Exception:
-                continue
+                new_cache = cls._build_process_map_fast()
+                
+                if new_cache or not cls._cache:
+                    cls._cache = new_cache
+                    cls._last_build = now
+                    cls._last_scan = now
+                    for inode_int in new_cache:
+                        cls._cache_timestamp[inode_int] = now
 
-        return list(set(inodes))[:max_inodes]
-
-    @classmethod
-    def _get_process_inodes_fast(cls, pid: int) -> Set[int]:
-        inodes = set()
-        fd_path = f"/proc/{pid}/fd"
-        max_fd_scan = Config().get('max_fd_per_process', 1024)
-
-        if not os.path.isdir(fd_path):
-            return inodes
-
-        timeout_seconds = Config().get('file_operation_timeout', 5)
-
-        try:
-            deadline = time.time() + timeout_seconds
-            fd_count = 0
-            for fd in os.listdir(fd_path):
-                if fd_count >= max_fd_scan:
-                    break
-                if time.time() >= deadline:
-                    break
-                try:
-                    link = os.readlink(os.path.join(fd_path, fd))
-                    match = re.search(r'socket:\[(\d+)\]', link)
-                    if match:
-                        inodes.add(int(match.group(1)))
-                    fd_count += 1
-                except (OSError, IOError):
-                    pass
-        except Exception:
-            pass
-
-        return inodes
+                cls._enforce_size_limit()
+                return cls._cache.copy()
+            except Exception as e:
+                Logger.get_instance().error(f"Failed to build process cache: {e}")
+                return cls._cache.copy() if cls._cache else {}
+            finally:
+                cls._building = False
+                cls._build_condition.notify_all()
 
     @classmethod
     def clear_cache(cls) -> None:
@@ -1289,69 +1384,6 @@ class ConnectionCache:
             cls._cleanup_thread = None
 
     @classmethod
-    def get_connections(
-        cls,
-        filepath: str,
-        family: int,
-        protocol_type: str,
-        include_process: bool = False
-    ) -> List[Connection]:
-        max_connections = Config().get('max_connections_per_scan', 50000)
-        timeout_seconds = Config().get('file_operation_timeout', 5)
-        cache_ttl = cls._get_cache_ttl()
-
-        try:
-            stat = os.stat(filepath)
-        except OSError:
-            return []
-
-        cache_key = (filepath, family, protocol_type, include_process, stat.st_mtime, stat.st_size, stat.st_ino)
-
-        with cls._lock:
-            now = time.time()
-
-            if cache_key in cls._cache:
-                entry = cls._cache[cache_key]
-                if now - entry.timestamp < cache_ttl:
-                    cls._hits += 1
-                    return [cls._copy_connection(c) for c in entry.data]
-
-            cls._misses += 1
-
-        with PerformanceTracker.timer(f"read_{os.path.basename(filepath)}"):
-            connections = cls._read_connections_stream(
-                filepath, family, protocol_type, include_process, max_connections
-            )
-
-            if len(connections) > max_connections:
-                connections = connections[:max_connections]
-
-        with cls._lock:
-            cls._cache[cache_key] = CacheEntry(connections, now, cache_ttl)
-            
-            max_entries = cls._get_max_entries()
-            if len(cls._cache) > max_entries:
-                oldest = min(cls._cache.keys(), key=lambda k: cls._cache[k].timestamp)
-                del cls._cache[oldest]
-
-        return connections
-
-    @classmethod
-    def _copy_connection(cls, conn: Connection) -> Connection:
-        return Connection(
-            proto=conn.proto,
-            protocol_type=conn.protocol_type,
-            state=conn.state,
-            local_ip=conn.local_ip,
-            local_port=conn.local_port,
-            remote_ip=conn.remote_ip,
-            remote_port=conn.remote_port,
-            inode=conn.inode,
-            process=conn.process,
-            timestamp=conn.timestamp
-        )
-
-    @classmethod
     def _read_connections_stream(
         cls,
         filepath: str,
@@ -1359,24 +1391,25 @@ class ConnectionCache:
         protocol_type: str,
         include_process: bool,
         max_connections: int
-    ) -> List[Connection]:
+    ) -> Generator[Connection, None, None]:
         if not os.path.isfile(filepath) or not os.access(filepath, os.R_OK):
-            return []
+            return
 
-        connections = []
         process_map = ProcessCache.get_process_map() if include_process else {}
         timeout_seconds = Config().get('file_operation_timeout', 5)
 
         state_map = TCP_STATES if protocol_type == 'tcp' else UDP_STATES
 
+        f = None
         try:
-            content = read_with_timeout(filepath, timeout_seconds)
+            content = FileReader.read_with_timeout(filepath, timeout_seconds)
             if content is None:
-                return []
+                return
                 
             lines = content.split('\n')
+            count = 0
             for line in lines[1:]:
-                if len(connections) >= max_connections:
+                if count >= max_connections:
                     break
                 
                 line = line.strip()
@@ -1433,14 +1466,76 @@ class ConnectionCache:
                         inode=inode,
                         process=process
                     )
-                    connections.append(connection)
+                    yield connection
+                    count += 1
                 except (ValueError, IndexError):
                     continue
         except Exception as e:
             Logger.get_instance().debug(f"Error reading {filepath}: {e}")
+            return
+        finally:
+            if f:
+                f.close()
+
+    @classmethod
+    def get_connections(
+        cls,
+        filepath: str,
+        family: int,
+        protocol_type: str,
+        include_process: bool = False
+    ) -> List[Connection]:
+        max_connections = Config().get('max_connections_per_scan', 50000)
+        timeout_seconds = Config().get('file_operation_timeout', 5)
+        cache_ttl = cls._get_cache_ttl()
+
+        try:
+            stat = os.stat(filepath)
+        except OSError:
             return []
 
+        cache_key = (filepath, family, protocol_type, include_process, stat.st_mtime, stat.st_size, stat.st_ino)
+
+        with cls._lock:
+            now = time.time()
+
+            if cache_key in cls._cache:
+                entry = cls._cache[cache_key]
+                if now - entry.timestamp < cache_ttl:
+                    cls._hits += 1
+                    return [cls._copy_connection(c) for c in entry.data]
+
+            cls._misses += 1
+
+        with PerformanceTracker.timer(f"read_{os.path.basename(filepath)}"):
+            connections = list(cls._read_connections_stream(
+                filepath, family, protocol_type, include_process, max_connections
+            ))
+
+        with cls._lock:
+            cls._cache[cache_key] = CacheEntry(connections, now, cache_ttl)
+            
+            max_entries = cls._get_max_entries()
+            if len(cls._cache) > max_entries:
+                oldest = min(cls._cache.keys(), key=lambda k: cls._cache[k].timestamp)
+                del cls._cache[oldest]
+
         return connections
+
+    @classmethod
+    def _copy_connection(cls, conn: Connection) -> Connection:
+        return Connection(
+            proto=conn.proto,
+            protocol_type=conn.protocol_type,
+            state=conn.state,
+            local_ip=conn.local_ip,
+            local_port=conn.local_port,
+            remote_ip=conn.remote_ip,
+            remote_port=conn.remote_port,
+            inode=conn.inode,
+            process=conn.process,
+            timestamp=conn.timestamp
+        )
 
     @classmethod
     def clear_cache(cls) -> None:
@@ -2045,7 +2140,7 @@ def display_performance_metrics(options: argparse.Namespace) -> None:
         print(f"  Connection cache: {COLORS['info'] if use_colors else ''}{connection_stats['cache_entries']}{COLORS['reset'] if use_colors else ''} entries, {COLORS['success'] if use_colors else ''}{connection_stats['hit_rate']}%{COLORS['reset'] if use_colors else ''} hits")
 
 def cleanup() -> None:
-    TempFileRegistry.cleanup()
+    TempFileManager.cleanup()
     FileReader.close_all()
     ConnectionCache.stop_cleanup_thread()
 
@@ -2098,6 +2193,8 @@ def test_ipv6_decoding() -> bool:
 
 def main() -> int:
     try:
+        ResourceLimits.initialize()
+        ResourceLimits.drop_privileges()
         PerformanceTracker.start()
 
         if not sys.platform.startswith('linux'):
