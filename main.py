@@ -17,8 +17,6 @@ import tracemalloc
 import resource
 import socket
 import gc
-import pwd
-import grp
 from typing import Dict, List, Optional, Tuple, Any, Set, Union, Generator, Callable
 from dataclasses import dataclass, field, asdict
 from collections import defaultdict, deque
@@ -81,9 +79,6 @@ COLORS = {
 class ConfigError(Exception):
     pass
 
-class SecurityError(Exception):
-    pass
-
 class ResourceLimitError(Exception):
     pass
 
@@ -96,35 +91,32 @@ class ConfigEntry:
 
 class ResourceLimits:
     _initialized = False
-    
-    @classmethod
-    def initialize(cls) -> None:
-        if cls._initialized:
-            return
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (30, 60))
-            resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024 * 1024, 150 * 1024 * 1024))
-            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, 4096))
-            resource.setrlimit(resource.RLIMIT_NPROC, (100, 200))
-            cls._initialized = True
-        except (resource.error, ValueError) as e:
-            raise ResourceLimitError(f"Failed to set resource limits: {e}")
 
     @classmethod
-    def drop_privileges(cls) -> None:
+    def initialize(cls, long_running: bool = False) -> None:
+        if cls._initialized:
+            return
+
+        limits = [
+            (resource.RLIMIT_FSIZE, 100 * 1024 * 1024),
+            (resource.RLIMIT_NOFILE, 2048),
+            (resource.RLIMIT_NPROC, 100),
+        ]
+
+        if not long_running:
+            limits.insert(0, (resource.RLIMIT_CPU, 30))
+
         try:
-            if os.geteuid() == 0:
-                try:
-                    nobody = pwd.getpwnam('nobody')
-                    nogroup = grp.getgrnam('nogroup')
-                    os.setgid(nogroup.gr_gid)
-                    os.setuid(nobody.pw_uid)
-                    os.environ['HOME'] = '/tmp'
-                    os.chdir('/tmp')
-                except (KeyError, OSError, pwd.error, grp.error) as e:
-                    raise SecurityError(f"Failed to drop privileges: {e}")
-        except OSError:
-            pass
+            for limit, target_soft in limits:
+                current_soft, current_hard = resource.getrlimit(limit)
+                if current_hard == resource.RLIM_INFINITY:
+                    new_soft = target_soft
+                else:
+                    new_soft = min(target_soft, current_hard)
+                resource.setrlimit(limit, (new_soft, current_hard))
+            cls._initialized = True
+        except (resource.error, ValueError, OSError) as e:
+            raise ResourceLimitError(f"Failed to set resource limits: {e}")
 
 class Config:
     _instance = None
@@ -139,7 +131,6 @@ class Config:
         'max_history': ConfigEntry(1000, 10, 10000, int),
         'rate_limit_requests': ConfigEntry(100, 1, 1000, int),
         'rate_limit_window': ConfigEntry(60, 1, 3600, int),
-        'max_cache_size': ConfigEntry(10000, 100, 100000, int),
         'max_cache_age': ConfigEntry(300, 60, 86400, int),
         'max_connections_per_scan': ConfigEntry(50000, 1000, 500000, int),
         'socket_read_timeout': ConfigEntry(5, 1, 30, int),
@@ -276,7 +267,7 @@ class Config:
             raise RuntimeError(f"Failed to load env file: {e}")
 
     def validate_required(self) -> None:
-        required_keys = ['refresh_interval', 'max_cache_size', 'file_operation_timeout']
+        required_keys = ['refresh_interval', 'max_cache_entries', 'file_operation_timeout']
         missing = []
         for key in required_keys:
             with self._lock:
@@ -309,6 +300,11 @@ class RotatingFileHandler:
                 return
 
             if os.path.getsize(self.filename) < self.max_bytes:
+                return
+
+            if self.backup_count <= 0:
+                with open(self.filename, 'w'):
+                    pass
                 return
 
             for i in range(self.backup_count - 1, 0, -1):
@@ -604,20 +600,20 @@ class Security:
 
 class RateLimiter:
     _requests = deque()
-    _last_cleanup = 0
+    _last_cleanup = 0.0
     _lock = threading.RLock()
     _max_requests = Config().get('rate_limit_requests', 100)
     _window = Config().get('rate_limit_window', 60)
 
     @classmethod
     def check_limit(cls) -> bool:
-        now = time.time()
+        now = time.monotonic()
 
         with cls._lock:
-            if now - cls._last_cleanup > 5:
-                while cls._requests and cls._requests[0] < now - cls._window:
-                    cls._requests.popleft()
-                cls._last_cleanup = now
+            cutoff = now - cls._window
+            while cls._requests and cls._requests[0] < cutoff:
+                cls._requests.popleft()
+            cls._last_cleanup = now
 
             if len(cls._requests) >= cls._max_requests:
                 return False
@@ -635,9 +631,11 @@ class RateLimiter:
         with cls._lock:
             cls._max_requests = Config().get('rate_limit_requests', 100)
             cls._window = Config().get('rate_limit_window', 60)
+            cls._requests.clear()
+            cls._last_cleanup = time.monotonic()
 
 class PerformanceTracker:
-    _start_time = time.time()
+    _start_time = time.monotonic()
     _memory_peak = 0
     _max_memory = 0
     _operations = 0
@@ -651,10 +649,10 @@ class PerformanceTracker:
 
     @classmethod
     def start(cls) -> None:
-        cls._start_time = time.time()
+        cls._start_time = time.monotonic()
         cls._memory_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         cls._max_memory = cls._memory_peak
-        cls._last_check = int(time.time())
+        cls._last_check = time.monotonic()
         try:
             tracemalloc.start()
             cls._tracemalloc_started = True
@@ -669,11 +667,11 @@ class PerformanceTracker:
     @classmethod
     @contextmanager
     def timer(cls, name: str):
-        start = time.time()
+        start = time.monotonic()
         try:
             yield
         finally:
-            duration = time.time() - start
+            duration = time.monotonic() - start
             with cls._lock:
                 if name not in cls._timers:
                     cls._timers[name] = {'total': 0.0, 'count': 0, 'max': 0.0, 'min': float('inf')}
@@ -717,7 +715,7 @@ class PerformanceTracker:
 
     @classmethod
     def get_metrics(cls) -> dict:
-        end_time = time.time()
+        end_time = time.monotonic()
         metrics = {
             'execution_time': round(end_time - cls._start_time, 4),
             'memory_peak_kb': cls._memory_peak,
@@ -754,12 +752,12 @@ class PerformanceTracker:
     @classmethod
     def reset(cls) -> None:
         with cls._lock:
-            cls._start_time = time.time()
+            cls._start_time = time.monotonic()
             cls._operations = 0
             cls._memory_checks = []
             cls._timers = {}
             cls._gc_triggered = False
-            cls._last_check = int(time.time())
+            cls._last_check = time.monotonic()
             if cls._tracemalloc_started:
                 try:
                     tracemalloc.stop()
@@ -822,22 +820,26 @@ class ErrorHandler:
 class FileReader:
     @staticmethod
     def read_with_timeout(filepath: str, timeout_seconds: int = 5) -> Optional[str]:
-        f = None
         try:
-            f = open(filepath, 'r')
+            deadline = time.monotonic() + timeout_seconds
             chunks = []
             total_size = 0
-            deadline = time.time() + timeout_seconds
-            while time.time() < deadline:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                total_size += len(chunk)
-                if total_size > MAX_FILE_READ_SIZE:
-                    break
-                chunks.append(chunk)
-            if time.time() >= deadline:
-                raise TimeoutError(f"Timeout reading {filepath}")
+
+            with open(filepath, 'r') as f:
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timeout reading {filepath}")
+
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+
+                    total_size += len(chunk)
+                    if total_size > MAX_FILE_READ_SIZE:
+                        return None
+
+                    chunks.append(chunk)
+
             return ''.join(chunks)
         except (OSError, IOError, TimeoutError) as e:
             Logger.get_instance().debug(f"Failed to read {filepath}: {e}")
@@ -845,31 +847,27 @@ class FileReader:
         except Exception as e:
             Logger.get_instance().debug(f"Unexpected error reading {filepath}: {e}")
             return None
-        finally:
-            if f:
-                f.close()
 
     @staticmethod
     def read_mmap(path: str, timeout_seconds: int = 5) -> Optional[str]:
-        f = None
         try:
-            deadline = time.time() + timeout_seconds
-            f = open(path, 'rb')
-            if time.time() >= deadline:
-                raise TimeoutError(f"Timeout mmap reading {path}")
-            file_size = os.fstat(f.fileno()).st_size
-            if file_size == 0:
-                return ""
-            if file_size > Config().get('max_file_size', 10485760):
-                return None
-            if time.time() >= deadline:
-                raise TimeoutError(f"Timeout mmap reading {path}")
-            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                if mm.size() != file_size:
-                    raise RuntimeError("File size changed during read")
-                if time.time() >= deadline:
+            deadline = time.monotonic() + timeout_seconds
+            with open(path, 'rb') as f:
+                if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timeout mmap reading {path}")
-                return mm.read().decode('ascii', errors='ignore')
+
+                file_size = os.fstat(f.fileno()).st_size
+                if file_size == 0:
+                    return ""
+                if file_size > Config().get('max_file_size', 10485760):
+                    return None
+
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    if mm.size() != file_size:
+                        raise RuntimeError("File size changed during read")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timeout mmap reading {path}")
+                    return mm.read().decode('ascii', errors='ignore')
         except TimeoutError:
             Logger.get_instance().debug(f"Timeout mmap reading {path}")
             return None
@@ -879,13 +877,6 @@ class FileReader:
         except Exception as e:
             Logger.get_instance().debug(f"Unexpected error in mmap read {path}: {e}")
             return None
-        finally:
-            if f:
-                f.close()
-
-    @classmethod
-    def close_all(cls) -> None:
-        pass
 
 class InputValidator:
     @staticmethod
@@ -957,13 +948,20 @@ class InputValidator:
         max_pid = Config().get('max_pid', 4194304)
         return Security.validate_integer(pid, 1, max_pid)
 
+    @staticmethod
+    def validate_bind_address(address: str) -> str:
+        try:
+            return str(ipaddress.ip_address(address))
+        except ValueError as e:
+            raise ValueError(f"Invalid bind address: {address}") from e
+
 class IPUtils:
     @staticmethod
     def hex_to_ipv4(hex_str: str) -> str:
         hex_str = hex_str.strip()
         if len(hex_str) != 8:
             return '0.0.0.0'
-        
+
         try:
             raw = bytes.fromhex(hex_str)
             return socket.inet_ntoa(raw[::-1])
@@ -975,10 +973,12 @@ class IPUtils:
         hex_str = hex_str.strip()
         if len(hex_str) != 32:
             return '::'
-        
+
         try:
-            addr_bytes = bytes.fromhex(hex_str)
-            return str(ipaddress.IPv6Address(addr_bytes))
+            raw = bytes.fromhex(hex_str)
+            if sys.byteorder == 'little':
+                raw = b''.join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+            return str(ipaddress.IPv6Address(raw))
         except (ValueError, TypeError, ipaddress.AddressValueError):
             return '::'
 
@@ -1052,7 +1052,7 @@ class ProcessCache:
 
     @classmethod
     def _cleanup_old_entries(cls):
-        now = time.time()
+        now = time.monotonic()
         max_age = cls._get_max_cache_age()
         to_delete = []
         for k, v in cls._cache_timestamp.items():
@@ -1083,9 +1083,9 @@ class ProcessCache:
             chunks = []
             total_size = 0
             max_size = 1024 * 1024
-            deadline = time.time() + timeout
+            deadline = time.monotonic() + timeout
             
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 chunk = f.read(4096)
                 if not chunk:
                     break
@@ -1111,33 +1111,30 @@ class ProcessCache:
         if Config().get('enable_udp_monitoring', False):
             proc_paths.extend(['/proc/net/udp', '/proc/net/udp6'])
 
+        inode_set = set()
         for filepath in proc_paths:
-            if len(inodes) >= max_inodes:
+            if len(inode_set) >= max_inodes:
                 break
 
             if not os.path.exists(filepath):
                 continue
 
-            f = None
             try:
                 content = FileReader.read_with_timeout(filepath, timeout_seconds)
                 if content is None:
                     continue
-                    
-                lines = content.split('\n')
-                for line in lines[1:]:
-                    match = cls._inode_pattern.search(line.strip())
-                    if match:
-                        inodes.append(int(match.group(1)))
-                        if len(inodes) >= max_inodes:
-                            break
-            except Exception:
-                continue
-            finally:
-                if f:
-                    f.close()
 
-        return list(set(inodes))[:max_inodes]
+                for line in content.splitlines()[1:]:
+                    fields = re.split(r'\s+', line.strip())
+                    if len(fields) < 10 or not fields[9].isdigit():
+                        continue
+                    inode_set.add(int(fields[9]))
+                    if len(inode_set) >= max_inodes:
+                        break
+            except (OSError, IOError, ValueError):
+                continue
+
+        return list(inode_set)
 
     @classmethod
     def _get_process_inodes_fast(cls, pid: int) -> Set[int]:
@@ -1151,12 +1148,12 @@ class ProcessCache:
         timeout_seconds = Config().get('file_operation_timeout', 5)
 
         try:
-            deadline = time.time() + timeout_seconds
+            deadline = time.monotonic() + timeout_seconds
             fd_count = 0
             for fd in os.listdir(fd_path):
                 if fd_count >= max_fd_scan:
                     break
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     break
                 try:
                     link = os.readlink(os.path.join(fd_path, fd))
@@ -1197,29 +1194,32 @@ class ProcessCache:
         if not inode_set:
             return process_map
 
-        scan_start = time.time()
+        scan_start = time.monotonic()
         max_scan_time = Config().get('max_process_scan_time', 30)
         skip_kernel = Config().get('skip_kernel_threads', True)
 
         timeout_seconds = Config().get('file_operation_timeout', 5)
 
+        scanned_pids = 0
         try:
             for entry in os.listdir('/proc'):
                 if not entry.isdigit():
                     continue
 
-                if time.time() - scan_start > max_scan_time:
+                if time.monotonic() - scan_start > max_scan_time:
                     break
 
                 pid = int(entry)
+                scanned_pids += 1
 
                 if skip_kernel and pid < 10:
                     continue
 
-                ok, memory_used = PerformanceTracker.check_memory_usage()
-                if not ok:
-                    Logger.get_instance().warning("Memory critical during process scan, stopping")
-                    break
+                if scanned_pids % 64 == 0:
+                    ok, _ = PerformanceTracker.check_memory_usage()
+                    if not ok:
+                        Logger.get_instance().warning("Memory critical during process scan, stopping")
+                        break
 
                 content = cls._read_process_status_stream(pid, timeout_seconds)
                 if content is None:
@@ -1246,35 +1246,34 @@ class ProcessCache:
 
     @classmethod
     def get_process_map(cls) -> Dict[int, str]:
-        now = time.time()
         ttl = cls._get_cache_ttl()
 
         with cls._lock:
+            now = time.monotonic()
             cls._cleanup_old_entries()
             cls._enforce_size_limit()
 
-            if cls._cache and (now - cls._last_build) <= ttl and not cls._building:
+            if cls._cache and now - cls._last_build <= ttl and not cls._building:
                 cls._hits += 1
                 return cls._cache.copy()
 
             if cls._building:
                 timeout_val = Config().get('cache_rebuild_lock_timeout', 30)
-                end_time = time.time() + timeout_val
-                
-                while cls._building and time.time() < end_time:
-                    remaining = end_time - time.time()
+                deadline = time.monotonic() + timeout_val
+
+                while cls._building:
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        break
+                        Logger.get_instance().warning("Process cache rebuild timed out")
+                        return cls._cache.copy() if cls._cache else {}
                     cls._build_condition.wait(min(0.1, remaining))
-                
-                if cls._building:
-                    Logger.get_instance().warning("Process cache rebuild timed out")
-                    return cls._cache.copy() if cls._cache else {}
-                
-                if cls._cache and (now - cls._last_build) <= ttl:
+
+                now = time.monotonic()
+                if cls._cache and now - cls._last_build <= ttl:
+                    cls._hits += 1
                     return cls._cache.copy()
 
-            ok, memory_used = PerformanceTracker.check_memory_usage()
+            ok, _ = PerformanceTracker.check_memory_usage()
             if not ok:
                 Logger.get_instance().warning("Memory usage critical, returning empty process map")
                 return {}
@@ -1282,22 +1281,25 @@ class ProcessCache:
             cls._misses += 1
             cls._building = True
 
-            try:
-                new_cache = cls._build_process_map_fast()
-                
+        try:
+            new_cache = cls._build_process_map_fast()
+            built_at = time.monotonic()
+
+            with cls._lock:
                 if new_cache or not cls._cache:
                     cls._cache = new_cache
-                    cls._last_build = now
-                    cls._last_scan = now
-                    for inode_int in new_cache:
-                        cls._cache_timestamp[inode_int] = now
+                    cls._cache_timestamp = {inode: built_at for inode in new_cache}
+                    cls._last_build = built_at
+                    cls._last_scan = built_at
 
                 cls._enforce_size_limit()
                 return cls._cache.copy()
-            except Exception as e:
-                Logger.get_instance().error(f"Failed to build process cache: {e}")
+        except Exception as e:
+            Logger.get_instance().error(f"Failed to build process cache: {e}")
+            with cls._lock:
                 return cls._cache.copy() if cls._cache else {}
-            finally:
+        finally:
+            with cls._lock:
                 cls._building = False
                 cls._build_condition.notify_all()
 
@@ -1335,7 +1337,7 @@ class ConnectionCache:
     _misses = 0
     _lock = threading.RLock()
     _cleanup_thread = None
-    _stop_cleanup = False
+    _stop_event = threading.Event()
 
     @classmethod
     def _get_max_entries(cls) -> int:
@@ -1346,42 +1348,44 @@ class ConnectionCache:
         return Config().get('connection_cache_ttl', 1)
 
     @classmethod
-    def _cleanup_worker(cls):
-        while not cls._stop_cleanup:
-            time.sleep(30)
+    def _cleanup_worker(cls) -> None:
+        while not cls._stop_event.wait(30):
             with cls._lock:
-                now = time.time()
-                to_delete = []
-                for key, entry in cls._cache.items():
-                    if now - entry.timestamp > entry.ttl:
-                        to_delete.append(key)
-                for key in to_delete:
-                    del cls._cache[key]
-                
+                now = time.monotonic()
+                expired = [
+                    key for key, entry in cls._cache.items()
+                    if now - entry.timestamp > entry.ttl
+                ]
+                for key in expired:
+                    cls._cache.pop(key, None)
+
                 max_entries = cls._get_max_entries()
                 if len(cls._cache) > max_entries:
                     keep_count = max(1, int(max_entries * 0.8))
                     sorted_entries = sorted(
                         cls._cache.items(),
-                        key=lambda x: x[1].timestamp
+                        key=lambda item: item[1].timestamp
                     )
                     for key, _ in sorted_entries[:-keep_count]:
-                        if key in cls._cache:
-                            del cls._cache[key]
+                        cls._cache.pop(key, None)
 
     @classmethod
-    def start_cleanup_thread(cls):
-        if cls._cleanup_thread is None:
-            cls._stop_cleanup = False
+    def start_cleanup_thread(cls) -> None:
+        with cls._lock:
+            if cls._cleanup_thread is not None and cls._cleanup_thread.is_alive():
+                return
+            cls._stop_event.clear()
             cls._cleanup_thread = threading.Thread(target=cls._cleanup_worker, daemon=True)
             cls._cleanup_thread.start()
 
     @classmethod
-    def stop_cleanup_thread(cls):
-        cls._stop_cleanup = True
-        if cls._cleanup_thread:
-            cls._cleanup_thread.join(timeout=5)
+    def stop_cleanup_thread(cls) -> None:
+        with cls._lock:
+            thread = cls._cleanup_thread
             cls._cleanup_thread = None
+            cls._stop_event.set()
+        if thread:
+            thread.join(timeout=5)
 
     @classmethod
     def _read_connections_stream(
@@ -1397,21 +1401,18 @@ class ConnectionCache:
 
         process_map = ProcessCache.get_process_map() if include_process else {}
         timeout_seconds = Config().get('file_operation_timeout', 5)
-
         state_map = TCP_STATES if protocol_type == 'tcp' else UDP_STATES
 
-        f = None
         try:
             content = FileReader.read_with_timeout(filepath, timeout_seconds)
             if content is None:
                 return
-                
-            lines = content.split('\n')
+
             count = 0
-            for line in lines[1:]:
+            for line in content.splitlines()[1:]:
                 if count >= max_connections:
                     break
-                
+
                 line = line.strip()
                 if not line:
                     continue
@@ -1421,19 +1422,13 @@ class ConnectionCache:
                     continue
 
                 try:
-                    local_addr = fields[1]
-                    remote_addr = fields[2]
-
-                    local_parts = local_addr.split(':')
-                    remote_parts = remote_addr.split(':')
-
+                    local_parts = fields[1].split(':', 1)
+                    remote_parts = fields[2].split(':', 1)
                     if len(local_parts) != 2 or len(remote_parts) != 2:
                         continue
 
-                    local_ip_hex = local_parts[0]
-                    local_port_hex = local_parts[1]
-                    remote_ip_hex = remote_parts[0]
-                    remote_port_hex = remote_parts[1]
+                    local_ip_hex, local_port_hex = local_parts
+                    remote_ip_hex, remote_port_hex = remote_parts
 
                     if family == AF_INET:
                         local_ip = IPUtils.hex_to_ipv4(local_ip_hex)
@@ -1448,14 +1443,9 @@ class ConnectionCache:
                     state = state_map.get(state_code, f"UNKNOWN-{state_code}")
                     proto = 'IPv4' if family == AF_INET else 'IPv6'
                     inode = fields[9]
+                    process = process_map.get(int(inode), '') if include_process and inode.isdigit() else ''
 
-                    process = ''
-                    if include_process and inode.isdigit():
-                        inode_int = int(inode)
-                        if inode_int in process_map:
-                            process = process_map[inode_int]
-
-                    connection = Connection(
+                    yield Connection(
                         proto=proto,
                         protocol_type=protocol_type.upper(),
                         state=state,
@@ -1466,16 +1456,11 @@ class ConnectionCache:
                         inode=inode,
                         process=process
                     )
-                    yield connection
                     count += 1
                 except (ValueError, IndexError):
                     continue
-        except Exception as e:
+        except (OSError, IOError) as e:
             Logger.get_instance().debug(f"Error reading {filepath}: {e}")
-            return
-        finally:
-            if f:
-                f.close()
 
     @classmethod
     def get_connections(
@@ -1486,7 +1471,6 @@ class ConnectionCache:
         include_process: bool = False
     ) -> List[Connection]:
         max_connections = Config().get('max_connections_per_scan', 50000)
-        timeout_seconds = Config().get('file_operation_timeout', 5)
         cache_ttl = cls._get_cache_ttl()
 
         try:
@@ -1494,17 +1478,22 @@ class ConnectionCache:
         except OSError:
             return []
 
-        cache_key = (filepath, family, protocol_type, include_process, stat.st_mtime, stat.st_size, stat.st_ino)
+        cache_key = (
+            filepath,
+            family,
+            protocol_type,
+            include_process,
+            stat.st_mtime_ns,
+            stat.st_size,
+            stat.st_ino
+        )
+        now = time.monotonic()
 
         with cls._lock:
-            now = time.time()
-
-            if cache_key in cls._cache:
-                entry = cls._cache[cache_key]
-                if now - entry.timestamp < cache_ttl:
-                    cls._hits += 1
-                    return [cls._copy_connection(c) for c in entry.data]
-
+            entry = cls._cache.get(cache_key)
+            if entry and now - entry.timestamp < cache_ttl:
+                cls._hits += 1
+                return [cls._copy_connection(c) for c in entry.data]
             cls._misses += 1
 
         with PerformanceTracker.timer(f"read_{os.path.basename(filepath)}"):
@@ -1513,14 +1502,13 @@ class ConnectionCache:
             ))
 
         with cls._lock:
-            cls._cache[cache_key] = CacheEntry(connections, now, cache_ttl)
-            
+            cls._cache[cache_key] = CacheEntry(connections, time.monotonic(), cache_ttl)
             max_entries = cls._get_max_entries()
             if len(cls._cache) > max_entries:
-                oldest = min(cls._cache.keys(), key=lambda k: cls._cache[k].timestamp)
-                del cls._cache[oldest]
+                oldest = min(cls._cache, key=lambda key: cls._cache[key].timestamp)
+                cls._cache.pop(oldest, None)
 
-        return connections
+        return [cls._copy_connection(c) for c in connections]
 
     @classmethod
     def _copy_connection(cls, conn: Connection) -> Connection:
@@ -1540,7 +1528,7 @@ class ConnectionCache:
     @classmethod
     def clear_cache(cls) -> None:
         with cls._lock:
-            cls._cache = {}
+            cls._cache.clear()
             cls._hits = 0
             cls._misses = 0
 
@@ -1845,7 +1833,7 @@ class ConnectionFilter:
         return False
 
 class ConnectionHistory:
-    _history = deque(maxlen=1000)
+    _history = deque()
     _lock = threading.RLock()
 
     @classmethod
@@ -1862,11 +1850,13 @@ class ConnectionHistory:
                 previous = cls._history[-1]
                 current_keys = {c.key() for c in current}
                 previous_keys = {c.key() for c in previous}
-
                 changes['added'] = list(current_keys - previous_keys)[:10]
                 changes['removed'] = list(previous_keys - current_keys)[:10]
 
-            cls._history.append(current)
+            cls._history.append([Connection(**asdict(c)) for c in current])
+            max_history = Config().get('max_history', 1000)
+            while len(cls._history) > max_history:
+                cls._history.popleft()
 
         return changes
 
@@ -1885,7 +1875,7 @@ class ConnectionHistory:
 
 class SignalHandler:
     _should_exit = False
-    _start_time = time.time()
+    _start_time = time.monotonic()
     _initialized = False
     _cleanup_functions = []
     _lock = threading.RLock()
@@ -1900,7 +1890,7 @@ class SignalHandler:
             if cls._initialized:
                 return
 
-            cls._start_time = time.time()
+            cls._start_time = time.monotonic()
             cls._initialized = True
 
             signal.signal(signal.SIGINT, cls._handle_signal)
@@ -1940,51 +1930,60 @@ class SignalHandler:
 class NetworkMonitor:
     def __init__(self, options: dict):
         self.options = options
-        self._last_scan = 0
+        self._last_scan = 0.0
+        self._scan_lock = threading.RLock()
 
     def get_connections(self) -> List[Connection]:
-        now = time.time()
-        if now - self._last_scan < 0.1:
-            time.sleep(0.1 - (now - self._last_scan))
-        self._last_scan = time.time()
+        with self._scan_lock:
+            now = time.monotonic()
+            elapsed = now - self._last_scan
+            if elapsed < 0.1:
+                time.sleep(0.1 - elapsed)
+            self._last_scan = time.monotonic()
 
-        if not RateLimiter.check_limit():
-            return []
+            if not RateLimiter.check_limit():
+                Logger.get_instance().warning("Rate limit reached")
+                return []
 
-        connections = []
-        include_process = self.options.get('processes', False)
-        enable_udp = Config().get('enable_udp_monitoring', False)
+            connections = []
+            include_process = self.options.get('processes', False)
+            enable_udp = Config().get('enable_udp_monitoring', False)
+            retry_count = Config().get('max_retry_attempts', 3)
+            retry_delay = Config().get('retry_base_delay', 0.1)
 
-        retry_count = Config().get('max_retry_attempts', 3)
-        retry_delay = Config().get('retry_base_delay', 0.1)
+            net_files = [
+                ('/proc/net/tcp', AF_INET, 'tcp'),
+                ('/proc/net/tcp6', AF_INET6, 'tcp'),
+            ]
 
-        net_files = [
-            ('/proc/net/tcp', AF_INET, 'tcp'),
-            ('/proc/net/tcp6', AF_INET6, 'tcp'),
-        ]
-        
-        if enable_udp:
-            net_files.extend([
-                ('/proc/net/udp', AF_INET, 'udp'),
-                ('/proc/net/udp6', AF_INET6, 'udp'),
-            ])
+            if enable_udp:
+                net_files.extend([
+                    ('/proc/net/udp', AF_INET, 'udp'),
+                    ('/proc/net/udp6', AF_INET6, 'udp'),
+                ])
 
-        for filepath, family, protocol in net_files:
-            for attempt in range(retry_count):
-                try:
-                    conns = ConnectionCache.get_connections(filepath, family, protocol, include_process)
-                    connections.extend(conns)
-                    break
-                except (OSError, IOError) as e:
-                    if attempt == retry_count - 1:
-                        Logger.get_instance().error(f"Failed to read {filepath}: {e}")
-                    else:
-                        time.sleep(retry_delay * (2 ** attempt))
-                except Exception as e:
-                    Logger.get_instance().error(f"Unexpected error reading {filepath}: {e}")
-                    break
+            for filepath, family, protocol in net_files:
+                for attempt in range(retry_count):
+                    try:
+                        connections.extend(
+                            ConnectionCache.get_connections(
+                                filepath,
+                                family,
+                                protocol,
+                                include_process
+                            )
+                        )
+                        break
+                    except (OSError, IOError) as e:
+                        if attempt == retry_count - 1:
+                            Logger.get_instance().error(f"Failed to read {filepath}: {e}")
+                        else:
+                            time.sleep(retry_delay * (2 ** attempt))
+                    except Exception as e:
+                        Logger.get_instance().error(f"Unexpected error reading {filepath}: {e}")
+                        break
 
-        return ConnectionFilter.filter(connections, self.options)
+            return ConnectionFilter.filter(connections, self.options)
 
 class ConnectionWatcher:
     def __init__(self, monitor: NetworkMonitor):
@@ -2052,44 +2051,56 @@ class Exporter:
         Exporter.to_file(content, filename)
 
 class PrometheusExporter:
-    def __init__(self, monitor: NetworkMonitor, port: int = 9090):
+    def __init__(self, monitor: NetworkMonitor, port: int = 9090, host: str = '127.0.0.1'):
         self.monitor = monitor
         self.port = port
+        self.host = host
         self.server = None
+        self.thread = None
 
-    def start(self) -> None:
+    def start(self) -> bool:
         try:
-            from http.server import HTTPServer, BaseHTTPRequestHandler
-            
+            from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
             class MetricsHandler(BaseHTTPRequestHandler):
                 def do_GET(self):
-                    if self.path == '/metrics':
-                        connections = self.server.monitor.get_connections()
-                        metrics = OutputFormatter.format_prometheus(connections)
-                        self.send_response(200)
-                        self.send_header('Content-Type', 'text/plain')
-                        self.end_headers()
-                        self.wfile.write(metrics.encode())
-                    else:
+                    if self.path != '/metrics':
                         self.send_response(404)
                         self.end_headers()
-                
+                        return
+
+                    connections = self.server.monitor.get_connections()
+                    metrics = OutputFormatter.format_prometheus(connections).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
+                    self.send_header('Content-Length', str(len(metrics)))
+                    self.end_headers()
+                    self.wfile.write(metrics)
+
                 def log_message(self, format, *args):
-                    pass
-            
-            self.server = HTTPServer(('', self.port), MetricsHandler)
+                    return
+
+            self.server = ThreadingHTTPServer((self.host, self.port), MetricsHandler)
             self.server.monitor = self.monitor
-            thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-            thread.start()
-            Logger.get_instance().info(f"Prometheus exporter started on port {self.port}")
-        except ImportError:
-            Logger.get_instance().error("HTTP server module not available")
-        except Exception as e:
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+            Logger.get_instance().info(
+                f"Prometheus exporter started on {self.host}:{self.port}"
+            )
+            return True
+        except (OSError, ValueError) as e:
+            self.server = None
             Logger.get_instance().error(f"Failed to start Prometheus exporter: {e}")
+            return False
 
     def stop(self) -> None:
         if self.server:
             self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+        if self.thread:
+            self.thread.join(timeout=5)
+            self.thread = None
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Monitor network connections on Linux')
@@ -2105,26 +2116,36 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument('--count', action='store_true', help='Show only counts')
     parser.add_argument('--processes', action='store_true', help='Show process info')
     parser.add_argument('--no-processes', action='store_true', help='Disable process scan')
-    parser.add_argument('--port', type=int, help='Filter by port')
-    parser.add_argument('--local-ip', help='Filter by local IP')
-    parser.add_argument('--remote-ip', help='Filter by remote IP')
+    parser.add_argument('--port', type=InputValidator.validate_port, help='Filter by port')
+    parser.add_argument('--local-ip', type=InputValidator.validate_ip_filter, help='Filter by local IP or CIDR')
+    parser.add_argument('--remote-ip', type=InputValidator.validate_ip_filter, help='Filter by remote IP or CIDR')
     parser.add_argument('--ipv4', action='store_true', help='IPv4 only')
     parser.add_argument('--ipv6', action='store_true', help='IPv6 only')
     parser.add_argument('--protocol', choices=['TCP', 'UDP'], help='Filter by protocol')
-    parser.add_argument('--watch', nargs='?', const=2, type=int, metavar='SEC', help='Watch mode')
-    parser.add_argument('--stats', action='store_true', help='Include statistics in output (for JSON format)')
-    parser.add_argument('--output', help='Output file')
+    parser.add_argument('--watch', nargs='?', const=2, type=InputValidator.validate_interval, metavar='SEC', help='Watch mode')
+    parser.add_argument('--stats', action='store_true', help='Include statistics in output')
+    parser.add_argument('--output', type=InputValidator.validate_output_file, help='Output file')
     parser.add_argument('--log-file', help='Log file')
     parser.add_argument('--config', help='Config file')
     parser.add_argument('--env-file', help='Environment file')
-    parser.add_argument('--prometheus-export', type=int, metavar='PORT', help='Start Prometheus exporter on port')
+    parser.add_argument('--prometheus-export', type=InputValidator.validate_port, metavar='PORT', help='Start Prometheus exporter on port')
+    parser.add_argument('--prometheus-host', type=InputValidator.validate_bind_address, default='127.0.0.1', help='Prometheus exporter bind address')
     parser.add_argument('-v', '--verbose', action='store_true', help='Verbose output')
     parser.add_argument('--debug', action='store_true', help='Debug mode')
     parser.add_argument('--version', action='store_true', help='Show version')
     parser.add_argument('--test-ipv4', action='store_true', help='Run IPv4 decoding tests')
     parser.add_argument('--test-ipv6', action='store_true', help='Run IPv6 decoding tests')
 
-    return parser.parse_args()
+    options = parser.parse_args()
+
+    if options.ipv4 and options.ipv6:
+        parser.error('--ipv4 and --ipv6 cannot be used together')
+    if options.json and options.csv:
+        parser.error('--json and --csv cannot be used together')
+    if options.no_processes and options.processes:
+        parser.error('--processes and --no-processes cannot be used together')
+
+    return options
 
 def display_performance_metrics(options: argparse.Namespace) -> None:
     if options.verbose or options.debug:
@@ -2141,7 +2162,6 @@ def display_performance_metrics(options: argparse.Namespace) -> None:
 
 def cleanup() -> None:
     TempFileManager.cleanup()
-    FileReader.close_all()
     ConnectionCache.stop_cleanup_thread()
 
 def test_ipv4_decoding() -> bool:
@@ -2171,11 +2191,11 @@ def test_ipv6_decoding() -> bool:
     test_cases = [
         ("00000000000000000000000000000000", "::"),
         ("00000000000000000000000001000000", "::1"),
-        ("FE800000000000000000000000000000", "fe80::"),
-        ("20010DB8000000000000000000000001", "2001:db8::1"),
-        ("0000000000000000FFFF000001000000", "::ffff:1.0.0.0"),
+        ("000080FE000000000000000000000000", "fe80::"),
+        ("B80D0120000000000000000001000000", "2001:db8::1"),
+        ("0000000000000000FFFF000000000001", "::ffff:1.0.0.0"),
     ]
-    
+
     print("Testing IPv6 decoding:")
     print("-" * 50)
     all_passed = True
@@ -2186,26 +2206,21 @@ def test_ipv6_decoding() -> bool:
         print(f"{status}: hex_to_ipv6('{hex_str}') = '{result}' (expected '{expected}')")
         if not passed:
             all_passed = False
-    
+
     print("-" * 50)
     print(f"Overall: {'PASSED' if all_passed else 'FAILED'}")
     return all_passed
 
 def main() -> int:
+    options = None
     try:
-        ResourceLimits.initialize()
-        ResourceLimits.drop_privileges()
-        PerformanceTracker.start()
-
         if not sys.platform.startswith('linux'):
             raise RuntimeError("Linux only")
-
-        Security.validate_proc_filesystem()
 
         options = parse_arguments()
 
         if options.version:
-            print("Network Monitor v2.0")
+            print("Network Monitor v2.1")
             return 0
 
         if options.test_ipv4:
@@ -2213,6 +2228,11 @@ def main() -> int:
 
         if options.test_ipv6:
             return 0 if test_ipv6_decoding() else 1
+
+        long_running = bool(options.watch or options.prometheus_export)
+        ResourceLimits.initialize(long_running=long_running)
+        PerformanceTracker.start()
+        Security.validate_proc_filesystem()
 
         config = Config()
 
@@ -2224,10 +2244,10 @@ def main() -> int:
 
         config.load_from_env()
         config.validate_required()
-
         RateLimiter.update_config()
 
         logger = Logger.get_instance()
+        logger.set_log_level(config.get('log_level', 'INFO'))
         if options.debug:
             logger.set_log_level('DEBUG')
 
@@ -2244,11 +2264,15 @@ def main() -> int:
         monitor = NetworkMonitor(vars(options))
 
         if options.prometheus_export:
-            exporter = PrometheusExporter(monitor, options.prometheus_export)
-            exporter.start()
-            print(f"Prometheus exporter running on port {options.prometheus_export}")
+            exporter = PrometheusExporter(monitor, options.prometheus_export, options.prometheus_host)
+            if not exporter.start():
+                return 1
+
+            print(
+                f"Prometheus exporter running on {options.prometheus_host}:{options.prometheus_export}"
+            )
             print("Press Ctrl+C to stop")
-            
+
             try:
                 while not SignalHandler.should_exit():
                     time.sleep(1)
@@ -2267,7 +2291,11 @@ def main() -> int:
 
         if options.count:
             stats = OutputFormatter._get_connection_stats(connections)
-            print(f"total={stats['total']} ipv4={stats['ipv4']} ipv6={stats['ipv6']} tcp={stats['by_protocol'].get('TCP', 0)} udp={stats['by_protocol'].get('UDP', 0)}")
+            print(
+                f"total={stats['total']} ipv4={stats['ipv4']} ipv6={stats['ipv6']} "
+                f"tcp={stats['by_protocol'].get('TCP', 0)} "
+                f"udp={stats['by_protocol'].get('UDP', 0)}"
+            )
             return 0
 
         if options.json:
@@ -2276,11 +2304,10 @@ def main() -> int:
             output = OutputFormatter.format_csv(connections)
         elif options.prometheus:
             output = OutputFormatter.format_prometheus(connections)
+        elif options.stats:
+            output = OutputFormatter.format_statistics(connections)
         else:
-            if options.stats:
-                output = OutputFormatter.format_statistics(connections)
-            else:
-                output = OutputFormatter.format_table(connections, options.processes)
+            output = OutputFormatter.format_table(connections, options.processes)
 
         if options.output:
             if options.csv or not options.json:
@@ -2291,19 +2318,18 @@ def main() -> int:
             print(output, end='')
 
         display_performance_metrics(options)
-
+        return 0
     except KeyboardInterrupt:
         return 130
     except ConfigError as e:
         ErrorHandler.handle_exception(e, True)
         return 1
     except Exception as e:
-        ErrorHandler.handle_exception(e, options.verbose if 'options' in locals() else False)
+        verbose = options.verbose if options is not None else False
+        ErrorHandler.handle_exception(e, verbose)
         return 1
     finally:
         cleanup()
-
-    return 0
 
 if __name__ == '__main__':
     sys.exit(main())
