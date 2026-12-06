@@ -1,0 +1,80 @@
+P Y T H O N   R O U T E S   /   4.0.0
+N O C T U R N A L   N E T W O R K   O B S E R V A T O R Y
+net:[4026531833]  ·  2.9 ms  ·  COMPLETE
+
+TRAFFIC OBSERVATORY
+────────────────────────────────────────────────────────────────────────────────────────────────────
+Ingress   ·            unknown
+Egress    ·            unknown
+Sockets   █            22
+
+SOCKET CONSTELLATION
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ESTABLISHED      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     14
+LISTEN           ━━━━━━━━━━━━━━━━━━━━━━━━━━━·····················      8
+
+ROUTING TOPOLOGY
+────────────────────────────────────────────────────────────────────────────────────────────────────
+┌─ eth0  ·  5 routes
+├── gateway 172.26.36.1
+└── 0.0.0.0/0 via 172.26.36.1 metric 0
+┌─ lo  ·  3 routes
+
+LISTENER BINDINGS
+────────────────────────────────────────────────────────────────────────────────────────────────────
+TCP4 127.0.0.1:35747  loopback
+TCP4 127.0.0.1:46331  loopback
+TCP4 127.0.0.1:46707  loopback
+TCP4 127.0.0.1:47165  loopback
+TCP4 127.0.0.1:50603  loopback
+TCP4 127.0.0.1:60907  loopback
+TCP4 0.0.0.0:1384  wildcard
+TCP4 0.0.0.0:8080  wildcard
+Binding scope is not a firewall or reachability test.
+
+KERNEL SIGNALS
+────────────────────────────────────────────────────────────────────────────────────────────────────
+No monitored counter increases detected; baseline may be absent.
+P Y T H O N   R O U T E S   /   4.0.0
+N O C T U R N A L   N E T W O R K   O B S E R V A T O R Y
+net:[4026531833]  ·  3.3 ms  ·  COMPLETE
+
+TRAFFIC OBSERVATORY
+────────────────────────────────────────────────────────────────────────────────────────────────────
+Ingress   ·█           171.3 B/s
+Egress    ·█           171.3 B/s
+Sockets   ██           22
+ ●
+ │
+ │
+·│
+eth0         RX 0.0 B/s            TX 0.0 B/s
+lo           RX 171.3 B/s          TX 171.3 B/s
+
+SOCKET CONSTELLATION
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ESTABLISHED      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     14
+LISTEN           ━━━━━━━━━━━━━━━━━━━━━━━━━━━·····················      8
+
+ROUTING TOPOLOGY
+────────────────────────────────────────────────────────────────────────────────────────────────────
+┌─ eth0  ·  5 routes
+├── gateway 172.26.36.1
+└── 0.0.0.0/0 via 172.26.36.1 metric 0
+┌─ lo  ·  3 routes
+
+LISTENER BINDINGS
+────────────────────────────────────────────────────────────────────────────────────────────────────
+TCP4 127.0.0.1:35747  loopback
+TCP4 127.0.0.1:46331  loopback
+TCP4 127.0.0.1:46707  loopback
+TCP4 127.0.0.1:47165  loopback
+TCP4 127.0.0.1:50603  loopback
+TCP4 127.0.0.1:60907  loopback
+TCP4 0.0.0.0:1384  wildcard
+TCP4 0.0.0.0:8080  wildcard
+Binding scope is not a firewall or reachability test.
+
+KERNEL SIGNALS
+────────────────────────────────────────────────────────────────────────────────────────────────────
+No monitored counter increases detected; baseline may be absent.
